@@ -26,3 +26,15 @@ jobs:
 
       - name: Run pytest
         run: pytest -v
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate docker-compose configuration
+        run: docker compose config -q
+
+      - name: Build Docker image
+        run: docker build -t sutureai-scoring:ci .
