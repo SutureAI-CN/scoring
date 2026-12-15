@@ -21,6 +21,10 @@ ENV/
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.p12
+*.pfx
 .tmp/
 
 # Runtime data, databases, uploads & temporary frames
@@ -30,6 +34,8 @@ temp_frames/
 *.db
 *.db-shm
 *.db-wal
+*.db-*
+*.sqlite*
 *.mp4
 *.mov
 *.webm
