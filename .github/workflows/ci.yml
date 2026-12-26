@@ -7,67 +7,8 @@ on:
     branches: [main]
 
 jobs:
-  hygiene:
-    name: Repository hygiene gate
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Check tracked files for forbidden secrets, databases, videos, and scratch artifacts
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import fnmatch
-          import subprocess
-          import sys
-          from pathlib import PurePosixPath
-
-          KEY_PATTERNS = ("*.pem", "*.key", "*.p12", "*.pfx")
-          DB_PATTERNS = ("*.db", "*.db-*", "*.db?*", "*.sqlite", "*.sqlite3", "*.sqlite-*", "*.sqlite3-*")
-          VIDEO_PATTERNS = ("*.mp4", "*.mov", "*.webm", "*.mkv", "*.avi")
-
-          raw = subprocess.check_output(["git", "ls-files", "-z"])
-          tracked = [
-              entry.decode("utf-8", errors="surrogateescape")
-              for entry in raw.split(b"\0")
-              if entry
-          ]
-
-          violations: list[tuple[str, str]] = []
-          for path in tracked:
-              parts = PurePosixPath(path).parts
-              name = parts[-1]
-              lower_name = name.lower()
-              reasons: list[str] = []
-
-              if lower_name == ".env" or (
-                  lower_name.startswith(".env.") and lower_name != ".env.example"
-              ):
-                  reasons.append("env secret file")
-              if any(fnmatch.fnmatchcase(lower_name, p) for p in KEY_PATTERNS):
-                  reasons.append("private key/cert")
-              if any(fnmatch.fnmatchcase(lower_name, p) for p in DB_PATTERNS):
-                  reasons.append("local database")
-              if any(fnmatch.fnmatchcase(lower_name, p) for p in VIDEO_PATTERNS):
-                  reasons.append("raw video file")
-              if any(p.lower() == ".tmp" for p in parts):
-                  reasons.append("scratch .tmp artifact")
-
-              if reasons:
-                  violations.append((path, ", ".join(reasons)))
-
-          if violations:
-              print(
-                  "Repository hygiene gate failed. Offending tracked files:",
-                  file=sys.stderr,
-              )
-              for path, reason in sorted(violations):
-                  print(f"  - {path} ({reason})", file=sys.stderr)
-              sys.exit(1)
-
-          print(f"Repository hygiene gate passed ({len(tracked)} tracked files checked).")
-          PY
+  eco-gate:
+    uses: SutureAI-CN/.github/.github/workflows/reusable-eco-gate.yml@main
 
   test:
     runs-on: ubuntu-latest
