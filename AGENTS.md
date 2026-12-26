@@ -2,6 +2,7 @@
 
 > **Parent Standards**: Always read **L0** [`SutureAI-CN/.github/AGENTS.md`](https://github.com/SutureAI-CN/.github/blob/main/AGENTS.md) first; load L1 docs (`git-and-pr-workflow.md`, `architecture-and-registries.md`, `dual-env-and-docker.md`) only when relevant.
 > **How to Extend**: Read [`docs/extension-playbook.md`](./docs/extension-playbook.md) before adding a `ScoringEngine`, prompt template, task capability, or evaluation metric.
+> **Team Focus & Human Newcomers**: Human newcomers focus on project walkthroughs, literature/product research, black-box testing/verification, and filing reproducible Issues + concise briefings per [`SutureAI-CN/.github/CONTRIBUTING.md`](https://github.com/SutureAI-CN/.github/blob/main/CONTRIBUTING.md) (no core coding required). Core code changes in this repository are executed by the Lead Maintainer + AI Agents consuming those verified Issues.
 
 ## Repo Boundaries & Runtime Contract
 
