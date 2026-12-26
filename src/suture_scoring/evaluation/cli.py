@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -93,6 +94,32 @@ def _fmt_sec_list(timestamps: Sequence[float]) -> str:
     return ", ".join(f"{t:.1f}s" for t in timestamps)
 
 
+def _escape_md_cell(value: str) -> str:
+    """Escape pipes and collapse line breaks so GFM table cells stay single-line."""
+    collapsed = " ".join(value.replace("\r\n", "\n").replace("\r", "\n").splitlines())
+    return collapsed.replace("|", r"\|")
+
+
+def _escape_md_inline_code(value: str) -> str:
+    """Wrap a cell value in GFM inline code without breaking tables or backticks."""
+    escaped = _escape_md_cell(value)
+    ticks = "`"
+    while ticks in escaped:
+        ticks += "`"
+    pad = " " if escaped.startswith("`") or escaped.endswith("`") else ""
+    return f"{ticks}{pad}{escaped}{pad}{ticks}"
+
+
+def _positive_finite_float(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(value) or value <= 0.0:
+        raise argparse.ArgumentTypeError(f"must be a finite number > 0, got {raw!r}")
+    return value
+
+
 def format_acceptance_report_markdown(report: DatasetAcceptanceReport) -> str:
     """Render a `DatasetAcceptanceReport` as clean GFM summary and per-video tables (§5)."""
     lines: list[str] = [
@@ -102,9 +129,10 @@ def format_acceptance_report_markdown(report: DatasetAcceptanceReport) -> str:
         f"- **Videos Evaluated**: {report.evaluatedVideoCount} / {report.videoCount}",
     ]
     if report.missingPredictionVideoIds:
-        lines.append(
-            f"- **Missing Predictions**: {', '.join(report.missingPredictionVideoIds)}"
+        escaped_missing = ", ".join(
+            _escape_md_cell(vid) for vid in report.missingPredictionVideoIds
         )
+        lines.append(f"- **Missing Predictions**: {escaped_missing}")
 
     ps = report.perSecond
     bd = report.boundary
@@ -217,7 +245,7 @@ def format_acceptance_report_markdown(report: DatasetAcceptanceReport) -> str:
         gt_out = ",".join(diag.gtRoundOutcomes) or "-"
         pred_out = ",".join(diag.predRoundOutcomes) or ("MISSING" if diag.predictionMissing else "-")
         lines.append(
-            f"| `{diag.videoId}` | {diag.gtRoundCount}/{diag.predRoundCount} | "
+            f"| {_escape_md_inline_code(diag.videoId)} | {diag.gtRoundCount}/{diag.predRoundCount} | "
             f"{gt_out} -> {pred_out} | {len(diag.matchedBoundaries)} | "
             f"{len(diag.missedBoundaries)} | {len(diag.falseAlarmBoundaries)} | "
             f"{_fmt_opt_float(max_err, digits=2, suffix='s')} | "
@@ -228,6 +256,7 @@ def format_acceptance_report_markdown(report: DatasetAcceptanceReport) -> str:
 
     if report.metadata is not None:
         meta = report.metadata
+        model_ver = _escape_md_cell(meta.modelVersion) if meta.modelVersion else "N/A"
         lines.extend(
             [
                 "",
@@ -235,7 +264,7 @@ def format_acceptance_report_markdown(report: DatasetAcceptanceReport) -> str:
                 "",
                 "| Field | Value |",
                 "|---|---|",
-                f"| Model Version | {meta.modelVersion or 'N/A'} |",
+                f"| Model Version | {model_ver} |",
                 f"| Montage Count | {meta.montageCount if meta.montageCount is not None else 'N/A'} |",
                 f"| API Call Count | {meta.apiCallCount if meta.apiCallCount is not None else 'N/A'} |",
                 f"| Total Elapsed | {_fmt_opt_float(meta.totalElapsedSeconds, digits=2, suffix='s')} |",
@@ -259,11 +288,11 @@ def format_demo_regression_markdown(result: DemoRegressionResult) -> str:
     ]
     for check in result.checks:
         lines.append(
-            f"| `{check.name}` | "
+            f"| {_escape_md_inline_code(check.name)} | "
             f"{_fmt_opt_float(check.expectedSec, digits=2, suffix='s')} | "
             f"{_fmt_opt_float(check.actualSec, digits=2, suffix='s')} | "
             f"{_fmt_opt_float(check.absErrorSec, digits=2, suffix='s')} | "
-            f"{_fmt_pass(check.passed)} | {check.detail} |"
+            f"{_fmt_pass(check.passed)} | {_escape_md_cell(check.detail)} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -316,19 +345,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--boundary-tolerance",
-        type=float,
+        type=_positive_finite_float,
         default=DEFAULT_BOUNDARY_TOLERANCE_SEC,
         help=f"Boundary matching tolerance in seconds (default: {DEFAULT_BOUNDARY_TOLERANCE_SEC})",
     )
     parser.add_argument(
         "--shift-tolerance",
-        type=float,
+        type=_positive_finite_float,
         default=DEFAULT_SHIFT_TOLERANCE_SEC,
         help=f"Montage shift-invariance max drift in seconds (default: {DEFAULT_SHIFT_TOLERANCE_SEC})",
     )
     parser.add_argument(
         "--demo-tolerance",
-        type=float,
+        type=_positive_finite_float,
         default=DEFAULT_DEMO_TOLERANCE_SEC,
         help=f"Demo anchor tolerance in seconds (default: {DEFAULT_DEMO_TOLERANCE_SEC})",
     )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from suture_scoring.evaluation.metrics import (
     DEFAULT_EPSILON,
     SEAM_EPSILON,
@@ -34,7 +36,34 @@ DEFAULT_DEMO_TOLERANCE_SEC = 1.0
 _INTERRUPTION_NOTE_KEYWORDS = ("interrupt", "中断", "截断", "no further footage")
 
 
-def _within_tolerance(actual: float, expected: float, tolerance_sec: float) -> tuple[bool, float]:
+def _require_positive_finite_tolerance(tolerance_sec: float) -> float:
+    if (
+        isinstance(tolerance_sec, bool)
+        or not isinstance(tolerance_sec, (int, float))
+        or not math.isfinite(tolerance_sec)
+        or tolerance_sec <= 0.0
+    ):
+        raise ValueError(f"tolerance_sec must be finite and > 0, got {tolerance_sec!r}")
+    return float(tolerance_sec)
+
+
+def _finite_or_none(value: float | None) -> float | None:
+    if value is None or not math.isfinite(value):
+        return None
+    return value
+
+
+def _within_tolerance(
+    actual: float,
+    expected: float,
+    tolerance_sec: float,
+) -> tuple[bool, float | None]:
+    if not (
+        math.isfinite(actual)
+        and math.isfinite(expected)
+        and math.isfinite(tolerance_sec)
+    ):
+        return False, None
     abs_err = abs(actual - expected)
     return abs_err <= tolerance_sec + SEAM_EPSILON, abs_err
 
@@ -64,6 +93,7 @@ def evaluate_demo_timeline(
     tolerance_sec: float = DEFAULT_DEMO_TOLERANCE_SEC,
 ) -> DemoRegressionResult:
     """Validate the canonical 116s two-round demo recording anchors on a `VideoTimeline`."""
+    tolerance_sec = _require_positive_finite_tolerance(tolerance_sec)
     checks: list[DemoAnchorCheck] = []
     errors: list[str] = []
 
@@ -79,17 +109,25 @@ def evaluate_demo_timeline(
         DEMO_DURATION_SEC,
         tolerance_sec,
     )
-    end_covers_duration = bool(timeline.intervals) and (
-        abs(timeline.intervals[-1].endSec - timeline.durationSeconds) <= DEFAULT_EPSILON
+    end_covers_duration = (
+        bool(timeline.intervals)
+        and math.isfinite(timeline.durationSeconds)
+        and math.isfinite(timeline.intervals[-1].endSec)
+        and abs(timeline.intervals[-1].endSec - timeline.durationSeconds) <= DEFAULT_EPSILON
     )
     struct_passed = structure.passed and dur_ok and end_covers_duration
     struct_detail_parts: list[str] = []
     if not structure.passed:
         struct_detail_parts.append("; ".join(structure.errors))
     if not dur_ok:
-        struct_detail_parts.append(
-            f"durationSeconds={timeline.durationSeconds} differs from {DEMO_DURATION_SEC}s by {dur_err:.2f}s"
-        )
+        if dur_err is None:
+            struct_detail_parts.append(
+                f"durationSeconds={timeline.durationSeconds} is non-finite"
+            )
+        else:
+            struct_detail_parts.append(
+                f"durationSeconds={timeline.durationSeconds} differs from {DEMO_DURATION_SEC}s by {dur_err:.2f}s"
+            )
     if not end_covers_duration:
         struct_detail_parts.append("intervals do not cover continuously to durationSeconds")
     record(
@@ -97,7 +135,11 @@ def evaluate_demo_timeline(
             name="timeline_structure",
             description="Timeline is contiguous from 0.0s to ~116.0s with no unmerged duplicate phases",
             expectedSec=DEMO_DURATION_SEC,
-            actualSec=timeline.intervals[-1].endSec if timeline.intervals else None,
+            actualSec=(
+                _finite_or_none(timeline.intervals[-1].endSec)
+                if timeline.intervals
+                else None
+            ),
             absErrorSec=dur_err if timeline.intervals else None,
             toleranceSec=tolerance_sec,
             passed=struct_passed,
@@ -138,7 +180,7 @@ def evaluate_demo_timeline(
                 name="round_1_start",
                 description="Round 1 starts at 2.0s",
                 expectedSec=DEMO_ROUND1_START_SEC,
-                actualSec=r1.startSec,
+                actualSec=_finite_or_none(r1.startSec),
                 absErrorSec=err,
                 toleranceSec=tolerance_sec,
                 passed=ok,
@@ -181,7 +223,7 @@ def evaluate_demo_timeline(
                 name="round_1_threading_start",
                 description="Round 1 threading starts at 17.0s",
                 expectedSec=DEMO_ROUND1_THREADING_START_SEC,
-                actualSec=first_th.startSec,
+                actualSec=_finite_or_none(first_th.startSec),
                 absErrorSec=start_err,
                 toleranceSec=tolerance_sec,
                 passed=start_ok,
@@ -191,17 +233,24 @@ def evaluate_demo_timeline(
 
         min_end = DEMO_ROUND1_THREADING_SUCCESS_SEC - tolerance_sec
         single_ok = len(r1_threading) == 1
-        span_ok = first_th.endSec >= min_end - SEAM_EPSILON
+        end_finite = math.isfinite(first_th.endSec)
+        span_ok = end_finite and first_th.endSec >= min_end - SEAM_EPSILON
         detail_parts = [f"count={len(r1_threading)}", f"endSec={first_th.endSec:.2f}s (min {min_end:.2f}s)"]
         if not single_ok:
             detail_parts.append("threading retry was split into multiple intervals")
+        if not end_finite:
+            detail_parts.append("endSec is non-finite")
         record(
             DemoAnchorCheck(
                 name="round_1_threading_continuity",
                 description="Round 1 threading is a single continuous interval spanning the 26s->27s retry",
                 expectedSec=DEMO_ROUND1_THREADING_SUCCESS_SEC,
-                actualSec=first_th.endSec,
-                absErrorSec=max(0.0, DEMO_ROUND1_THREADING_SUCCESS_SEC - first_th.endSec),
+                actualSec=_finite_or_none(first_th.endSec),
+                absErrorSec=(
+                    max(0.0, DEMO_ROUND1_THREADING_SUCCESS_SEC - first_th.endSec)
+                    if end_finite
+                    else None
+                ),
                 toleranceSec=tolerance_sec,
                 passed=single_ok and span_ok,
                 detail=", ".join(detail_parts),
@@ -242,7 +291,7 @@ def evaluate_demo_timeline(
                 name="round_1_knot_start",
                 description="Round 1 knot_tying starts at 45.0s",
                 expectedSec=DEMO_ROUND1_KNOT_START_SEC,
-                actualSec=first_kn.startSec,
+                actualSec=_finite_or_none(first_kn.startSec),
                 absErrorSec=start_err,
                 toleranceSec=tolerance_sec,
                 passed=start_ok,
@@ -251,20 +300,27 @@ def evaluate_demo_timeline(
         )
 
         single_ok = len(r1_knot) == 1
-        span_ok = first_kn.endSec >= DEMO_ROUND1_KNOT_LAST_THROW_SEC - SEAM_EPSILON
+        end_finite = math.isfinite(first_kn.endSec)
+        span_ok = end_finite and first_kn.endSec >= DEMO_ROUND1_KNOT_LAST_THROW_SEC - SEAM_EPSILON
         detail_parts = [
             f"count={len(r1_knot)}",
             f"endSec={first_kn.endSec:.2f}s (min {DEMO_ROUND1_KNOT_LAST_THROW_SEC:.2f}s)",
         ]
         if not single_ok:
             detail_parts.append("continuous knot throws were split into multiple intervals")
+        if not end_finite:
+            detail_parts.append("endSec is non-finite")
         record(
             DemoAnchorCheck(
                 name="round_1_knot_continuity",
                 description="Round 1 knot_tying is a single continuous interval spanning throws at 53s, 58s, 62s",
                 expectedSec=DEMO_ROUND1_KNOT_LAST_THROW_SEC,
-                actualSec=first_kn.endSec,
-                absErrorSec=max(0.0, DEMO_ROUND1_KNOT_LAST_THROW_SEC - first_kn.endSec),
+                actualSec=_finite_or_none(first_kn.endSec),
+                absErrorSec=(
+                    max(0.0, DEMO_ROUND1_KNOT_LAST_THROW_SEC - first_kn.endSec)
+                    if end_finite
+                    else None
+                ),
                 toleranceSec=0.0,
                 passed=single_ok and span_ok,
                 detail=", ".join(detail_parts),
@@ -291,7 +347,7 @@ def evaluate_demo_timeline(
                 name="round_1_complete",
                 description="Round 1 completes at 73.0s with outcome='completed'",
                 expectedSec=DEMO_ROUND1_COMPLETE_SEC,
-                actualSec=r1.endSec,
+                actualSec=_finite_or_none(r1.endSec),
                 absErrorSec=end_err,
                 toleranceSec=tolerance_sec,
                 passed=end_ok and outcome_ok,
@@ -310,15 +366,21 @@ def evaluate_demo_timeline(
             )
         )
     else:
-        gap_sec = r2.startSec - r1.endSec
-        gap_ok = gap_sec > DEFAULT_EPSILON
+        bounds_finite = math.isfinite(r1.endSec) and math.isfinite(r2.startSec)
+        gap_sec = (r2.startSec - r1.endSec) if bounds_finite else None
+        gap_ok = gap_sec is not None and gap_sec > DEFAULT_EPSILON
         record(
             DemoAnchorCheck(
                 name="inter_round_gap",
                 description="Inter-round gap preserved between Round 1 end and Round 2 start",
-                actualSec=max(0.0, gap_sec),
+                actualSec=max(0.0, gap_sec) if gap_sec is not None else None,
                 passed=gap_ok,
-                detail=f"r1.endSec={r1.endSec:.2f}s -> r2.startSec={r2.startSec:.2f}s (gap={gap_sec:.2f}s)",
+                detail=(
+                    f"r1.endSec={r1.endSec:.2f}s -> r2.startSec={r2.startSec:.2f}s "
+                    f"(gap={gap_sec:.2f}s)"
+                    if gap_sec is not None
+                    else f"non-finite round boundary (r1.endSec={r1.endSec}, r2.startSec={r2.startSec})"
+                ),
             )
         )
 
@@ -340,7 +402,7 @@ def evaluate_demo_timeline(
                 name="round_2_start",
                 description="Round 2 starts at 83.0s",
                 expectedSec=DEMO_ROUND2_START_SEC,
-                actualSec=r2.startSec,
+                actualSec=_finite_or_none(r2.startSec),
                 absErrorSec=err,
                 toleranceSec=tolerance_sec,
                 passed=ok,
@@ -373,7 +435,7 @@ def evaluate_demo_timeline(
                 name="round_2_threading_start",
                 description="Round 2 threading starts at 96.0s",
                 expectedSec=DEMO_ROUND2_THREADING_START_SEC,
-                actualSec=first_r2_th.startSec,
+                actualSec=_finite_or_none(first_r2_th.startSec),
                 absErrorSec=err,
                 toleranceSec=tolerance_sec,
                 passed=ok,
@@ -405,8 +467,11 @@ def evaluate_demo_timeline(
                 DEMO_ROUND2_INTERRUPTED_SEC,
                 tolerance_sec,
             )
-        covers_116 = bool(timeline.intervals) and (
-            abs(timeline.intervals[-1].endSec - DEMO_DURATION_SEC) <= tolerance_sec + SEAM_EPSILON
+        covers_116 = (
+            bool(timeline.intervals)
+            and math.isfinite(timeline.intervals[-1].endSec)
+            and abs(timeline.intervals[-1].endSec - DEMO_DURATION_SEC)
+            <= tolerance_sec + SEAM_EPSILON
         )
         detail_parts = [
             f"outcome={r2.outcome!r}",
@@ -418,7 +483,7 @@ def evaluate_demo_timeline(
                 name="round_2_interrupted",
                 description="Round 2 outcome='interrupted' with interruptedAtSec=114.0s and coverage to 116.0s",
                 expectedSec=DEMO_ROUND2_INTERRUPTED_SEC,
-                actualSec=int_at,
+                actualSec=_finite_or_none(int_at),
                 absErrorSec=int_err,
                 toleranceSec=tolerance_sec,
                 passed=outcome_ok and int_ok and covers_116,
@@ -439,11 +504,18 @@ def _find_closest_event(
     events: list[ScoringEvent],
     code: str,
     expected_sec: float,
-) -> ScoringEvent | None:
-    matching = [ev for ev in events if ev.code == code]
+    *,
+    excluded_indices: set[int] | None = None,
+) -> tuple[int, ScoringEvent] | None:
+    excluded = excluded_indices or set()
+    matching = [
+        (idx, ev)
+        for idx, ev in enumerate(events)
+        if idx not in excluded and ev.code == code and math.isfinite(ev.t)
+    ]
     if not matching:
         return None
-    return min(matching, key=lambda ev: abs(ev.t - expected_sec))
+    return min(matching, key=lambda pair: abs(pair[1].t - expected_sec))
 
 
 def evaluate_demo_events_v1(
@@ -452,6 +524,7 @@ def evaluate_demo_events_v1(
     tolerance_sec: float = DEFAULT_DEMO_TOLERANCE_SEC,
 ) -> DemoRegressionResult:
     """Validate canonical 116s demo event anchors on a `ScoringResultV1` payload."""
+    tolerance_sec = _require_positive_finite_tolerance(tolerance_sec)
     checks: list[DemoAnchorCheck] = []
     errors: list[str] = []
 
@@ -471,7 +544,7 @@ def evaluate_demo_events_v1(
             name="duration_seconds",
             description="Duration matches canonical 116.0s demo recording",
             expectedSec=DEMO_DURATION_SEC,
-            actualSec=result.durationSeconds,
+            actualSec=_finite_or_none(result.durationSeconds),
             absErrorSec=dur_err,
             toleranceSec=tolerance_sec,
             passed=dur_ok,
@@ -516,9 +589,15 @@ def evaluate_demo_events_v1(
         ),
     ]
 
+    used_event_indices: set[int] = set()
     for check_name, event_code, expected_sec, desc in event_anchors:
-        closest = _find_closest_event(result.events, event_code, expected_sec)
-        if closest is None:
+        match = _find_closest_event(
+            result.events,
+            event_code,
+            expected_sec,
+            excluded_indices=used_event_indices,
+        )
+        if match is None:
             record(
                 DemoAnchorCheck(
                     name=check_name,
@@ -526,21 +605,28 @@ def evaluate_demo_events_v1(
                     expectedSec=expected_sec,
                     toleranceSec=tolerance_sec,
                     passed=False,
-                    detail=f"no event with code={event_code!r} found",
+                    detail=f"no available finite event with code={event_code!r} found",
                 )
             )
             continue
+        event_idx, closest = match
         ok, err = _within_tolerance(closest.t, expected_sec, tolerance_sec)
+        if ok:
+            used_event_indices.add(event_idx)
         record(
             DemoAnchorCheck(
                 name=check_name,
                 description=desc,
                 expectedSec=expected_sec,
-                actualSec=closest.t,
+                actualSec=_finite_or_none(closest.t),
                 absErrorSec=err,
                 toleranceSec=tolerance_sec,
                 passed=ok,
-                detail=f"closest {event_code!r} event at t={closest.t:.2f}s (delta={err:.2f}s)",
+                detail=(
+                    f"closest {event_code!r} event at t={closest.t:.2f}s (delta={err:.2f}s)"
+                    if err is not None
+                    else f"closest {event_code!r} event has non-finite timestamp t={closest.t}"
+                ),
             )
         )
 

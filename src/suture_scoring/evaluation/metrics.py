@@ -60,6 +60,10 @@ def validate_timeline_structure(
         )
 
     duration = timeline.durationSeconds
+    duration_finite = math.isfinite(duration)
+    if not duration_finite:
+        errors.append(f"durationSeconds must be finite, got {duration}")
+
     for idx, interval in enumerate(intervals):
         if not (math.isfinite(interval.startSec) and math.isfinite(interval.endSec)):
             errors.append(f"interval[{idx}] has non-finite timestamps")
@@ -70,7 +74,7 @@ def validate_timeline_structure(
             errors.append(
                 f"interval[{idx}] endSec ({interval.endSec}) <= startSec ({interval.startSec})"
             )
-        if interval.endSec > duration + epsilon:
+        if duration_finite and interval.endSec > duration + epsilon:
             errors.append(
                 f"interval[{idx}] endSec ({interval.endSec}) > durationSeconds ({duration})"
             )
@@ -102,7 +106,7 @@ def validate_timeline_structure(
             )
 
     last_end = intervals[-1].endSec
-    if math.isfinite(last_end) and abs(last_end - duration) > epsilon:
+    if duration_finite and math.isfinite(last_end) and abs(last_end - duration) > epsilon:
         errors.append(
             f"last interval must end at durationSeconds ({duration}), got {last_end}"
         )
@@ -144,6 +148,8 @@ def _sample_video_seconds(
     pred: VideoTimeline,
 ) -> tuple[int, list[tuple[int, PhaseLabel, PhaseLabel | None]]]:
     """Sample `(second, gt_label, pred_label)` across `0 .. floor(gt.durationSeconds) - 1`."""
+    if not math.isfinite(gt.durationSeconds):
+        raise ValueError(f"gt.durationSeconds must be finite, got {gt.durationSeconds}")
     num_seconds = max(0, int(math.floor(gt.durationSeconds)))
     samples: list[tuple[int, PhaseLabel, PhaseLabel | None]] = []
     for sec in range(num_seconds):
@@ -291,7 +297,7 @@ def extract_visible_starts(
         starts[key].append(interval.startSec)
 
     for key in starts:
-        starts[key].sort()
+        starts[key].sort(key=lambda sec: (0, sec) if math.isfinite(sec) else (1, 0.0))
 
     return dict(starts), unknown_t0_keys
 
@@ -318,8 +324,15 @@ def match_boundary_starts(
     Because order-preserving matching on 1D timestamps is globally optimal under L1 error
     and uniform tolerance, O(N * M) dynamic programming finds the exact optimum.
     """
-    gt = sorted(gt_starts)
-    pred = sorted(pred_starts)
+    if math.isnan(tolerance_sec) or tolerance_sec < 0.0:
+        raise ValueError(
+            f"tolerance_sec must be non-negative and not NaN, got {tolerance_sec}"
+        )
+
+    gt = sorted(t for t in gt_starts if math.isfinite(t))
+    pred = sorted(t for t in pred_starts if math.isfinite(t))
+    invalid_gt = [t for t in gt_starts if not math.isfinite(t)]
+    invalid_pred = [t for t in pred_starts if not math.isfinite(t)]
     n = len(gt)
     m = len(pred)
 
@@ -349,7 +362,9 @@ def match_boundary_starts(
                 best_choice = 2
 
             err = abs(p_val - g_val)
-            if math.isinf(tolerance_sec) or err <= tolerance_sec + SEAM_EPSILON:
+            if math.isfinite(err) and (
+                tolerance_sec == math.inf or err <= tolerance_sec + SEAM_EPSILON
+            ):
                 prev_count, prev_neg_err = dp[i - 1][j - 1]
                 match_state = (prev_count + 1, prev_neg_err - err)
                 if _is_better_dp_state(match_state, best_state):
@@ -382,6 +397,8 @@ def match_boundary_starts(
     matched.reverse()
     unmatched_gt.reverse()
     unmatched_pred.reverse()
+    unmatched_gt.extend(invalid_gt)
+    unmatched_pred.extend(invalid_pred)
     return matched, unmatched_gt, unmatched_pred
 
 
@@ -462,12 +479,28 @@ def _nearest_rank_p90(values: Sequence[float]) -> float | None:
     return sorted_vals[max(0, min(idx, len(sorted_vals) - 1))]
 
 
+def _require_positive_finite_tolerance(
+    tolerance_sec: float,
+    *,
+    name: str = "tolerance_sec",
+) -> float:
+    if (
+        isinstance(tolerance_sec, bool)
+        or not isinstance(tolerance_sec, (int, float))
+        or not math.isfinite(tolerance_sec)
+        or tolerance_sec <= 0.0
+    ):
+        raise ValueError(f"{name} must be finite and > 0, got {tolerance_sec!r}")
+    return float(tolerance_sec)
+
+
 def evaluate_boundary_localization(
     pairs: Sequence[tuple[VideoTimeline, VideoTimeline]],
     *,
     tolerance_sec: float = DEFAULT_BOUNDARY_TOLERANCE_SEC,
 ) -> BoundaryEvaluation:
     """Evaluate threading & knot_tying boundary precision, recall, and combined P90 error."""
+    tolerance_sec = _require_positive_finite_tolerance(tolerance_sec)
     pairs_by_phase: dict[PhaseLabel, list[BoundaryPair]] = {
         phase: [] for phase in BOUNDARY_PHASES
     }
@@ -557,6 +590,13 @@ def _check_video_multi_round(
     errors: list[str] = []
     pred_chronology_ok = True
     seen_pred_indices: set[int] = set()
+    duration_finite = math.isfinite(pred.durationSeconds)
+    if not duration_finite:
+        pred_chronology_ok = False
+        errors.append(
+            f"{gt.videoId}: predicted durationSeconds must be finite, "
+            f"got {pred.durationSeconds}"
+        )
 
     for idx, rnd in enumerate(pred.rounds):
         if rnd.roundIndex in seen_pred_indices:
@@ -566,13 +606,30 @@ def _check_video_multi_round(
             )
         seen_pred_indices.add(rnd.roundIndex)
 
-        if rnd.startSec < -epsilon or rnd.endSec > pred.durationSeconds + epsilon:
+        if rnd.interruptedAtSec is not None and not math.isfinite(rnd.interruptedAtSec):
+            pred_chronology_ok = False
+            errors.append(
+                f"{gt.videoId} round {rnd.roundIndex}: non-finite "
+                f"interruptedAtSec ({rnd.interruptedAtSec})"
+            )
+
+        timestamps_finite = math.isfinite(rnd.startSec) and math.isfinite(rnd.endSec)
+        if not timestamps_finite:
+            pred_chronology_ok = False
+            errors.append(
+                f"{gt.videoId} round {rnd.roundIndex}: non-finite timestamps "
+                f"[{rnd.startSec}, {rnd.endSec}]"
+            )
+        if timestamps_finite and (
+            rnd.startSec < -epsilon
+            or (duration_finite and rnd.endSec > pred.durationSeconds + epsilon)
+        ):
             pred_chronology_ok = False
             errors.append(
                 f"{gt.videoId} round {rnd.roundIndex}: bounds "
                 f"[{rnd.startSec}, {rnd.endSec}] outside [0, {pred.durationSeconds}]"
             )
-        if rnd.endSec <= rnd.startSec + epsilon:
+        if timestamps_finite and rnd.endSec <= rnd.startSec + epsilon:
             pred_chronology_ok = False
             errors.append(
                 f"{gt.videoId} round {rnd.roundIndex}: endSec ({rnd.endSec}) "
@@ -580,7 +637,11 @@ def _check_video_multi_round(
             )
         if idx > 0:
             prev = pred.rounds[idx - 1]
-            if rnd.startSec < prev.endSec - epsilon:
+            if (
+                timestamps_finite
+                and math.isfinite(prev.endSec)
+                and rnd.startSec < prev.endSec - epsilon
+            ):
                 pred_chronology_ok = False
                 errors.append(
                     f"{gt.videoId}: predicted round {rnd.roundIndex} starts at "
@@ -698,6 +759,7 @@ def evaluate_shift_invariance_dataset(
     tolerance_sec: float = DEFAULT_SHIFT_TOLERANCE_SEC,
 ) -> ShiftInvarianceEvaluation:
     """Evaluate montage cut-point shift invariance across one or more video pairs."""
+    tolerance_sec = _require_positive_finite_tolerance(tolerance_sec)
     added_starts = 0
     lost_starts = 0
     max_offset_sec = 0.0
@@ -814,6 +876,12 @@ def evaluate_dataset(
     metadata: RunMetadata | None = None,
 ) -> DatasetAcceptanceReport:
     """Run all acceptance gates across a dataset and produce replayable diagnostics."""
+    boundary_tolerance_sec = _require_positive_finite_tolerance(
+        boundary_tolerance_sec, name="boundary_tolerance_sec"
+    )
+    shift_tolerance_sec = _require_positive_finite_tolerance(
+        shift_tolerance_sec, name="shift_tolerance_sec"
+    )
     _index_by_video_id(ground_truths, role="ground_truth")
     pred_by_id = _index_by_video_id(predictions, role="prediction")
 
@@ -862,9 +930,11 @@ def evaluate_dataset(
             if idx == 0 or sec != misclassified_secs[idx - 1] + 1:
                 replay_timestamps.add(float(sec))
         for point in v_missed:
-            replay_timestamps.add(point.sec)
+            if math.isfinite(point.sec):
+                replay_timestamps.add(point.sec)
         for point in v_fp:
-            replay_timestamps.add(point.sec)
+            if math.isfinite(point.sec):
+                replay_timestamps.add(point.sec)
 
         video_passed = (
             structure_res.passed
@@ -905,6 +975,11 @@ def evaluate_dataset(
         shifted_by_id = _index_by_video_id(shifted_predictions, role="shifted_prediction")
         shift_pairs: list[tuple[VideoTimeline, VideoTimeline]] = []
         missing_shift_errors: list[str] = []
+        for gt, _pred in matched_pairs:
+            if gt.videoId not in shifted_by_id:
+                missing_shift_errors.append(
+                    f"missing shifted prediction for evaluated video {gt.videoId!r}"
+                )
         for video_id, shifted in shifted_by_id.items():
             baseline = pred_by_id.get(video_id)
             if baseline is None:

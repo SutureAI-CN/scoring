@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import re
 from typing import Any
 
@@ -14,6 +15,7 @@ from suture_scoring.engines.base import ScoringEngine
 from suture_scoring.media import (
     MediaValidationError,
     safe_delete_file,
+    sanitize_filename,
     save_uploaded_stream,
     validate_video_extension,
 )
@@ -194,6 +196,15 @@ def create_job(
 
     parsed_options = _parse_options(options)
 
+    if durationSeconds is not None and (
+        not math.isfinite(durationSeconds) or durationSeconds < 0.0
+    ):
+        raise ApiError(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="bad_request",
+            message="durationSeconds must be a finite non-negative number.",
+        )
+
     try:
         validate_video_extension(video.filename)
     except MediaValidationError as exc:
@@ -239,15 +250,19 @@ def create_job(
             retryable=exc.retryable,
         ) from exc
 
-    record, created = store.create_or_get_job(
-        job_id=validated_job_id,
-        task_id=normalized_task_id,
-        video_path=saved.path,
-        original_filename=video.filename,
-        sha256=saved.sha256,
-        client_duration_seconds=durationSeconds,
-        options=parsed_options,
-    )
+    try:
+        record, created = store.create_or_get_job(
+            job_id=validated_job_id,
+            task_id=normalized_task_id,
+            video_path=saved.path,
+            original_filename=sanitize_filename(video.filename) or saved.path.name,
+            sha256=saved.sha256,
+            client_duration_seconds=durationSeconds,
+            options=parsed_options,
+        )
+    except Exception:
+        safe_delete_file(saved.path)
+        raise
     if not created:
         # Lost a race against an identical concurrent jobId submission.
         safe_delete_file(saved.path)
