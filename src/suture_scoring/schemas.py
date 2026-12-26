@@ -80,6 +80,7 @@ class ScoringResultV1(BaseModel):
     dimensions: list[DimensionScore]
     events: list[ScoringEvent]
     notes: list[str] = Field(default_factory=list)
+    notesZh: list[str] | None = None
     model: ModelInfo
     processingMs: int | None = Field(default=None, ge=0)
 
