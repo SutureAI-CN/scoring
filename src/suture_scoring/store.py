@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -163,6 +164,17 @@ class JobStore:
 
             now = utc_now_iso()
             options_json = json.dumps(options or {}, ensure_ascii=False)
+            clean_duration = (
+                float(client_duration_seconds)
+                if (
+                    client_duration_seconds is not None
+                    and not isinstance(client_duration_seconds, bool)
+                    and isinstance(client_duration_seconds, (int, float))
+                    and math.isfinite(client_duration_seconds)
+                    and client_duration_seconds >= 0.0
+                )
+                else None
+            )
             self._conn.execute(
                 """
                 INSERT INTO jobs (
@@ -178,7 +190,7 @@ class JobStore:
                     str(video_path),
                     original_filename,
                     sha256,
-                    client_duration_seconds,
+                    clean_duration,
                     options_json,
                     now,
                     now,
@@ -202,7 +214,7 @@ class JobStore:
             if record is None or record.status != "queued":
                 return False
 
-            next_progress = max(record.progress, min(1.0, max(0.0, progress)))
+            next_progress = self._monotonic_progress(record.progress, progress)
             next_stage = self._monotonic_stage(record.stage, stage)
             now = utc_now_iso()
             self._conn.execute(
@@ -230,8 +242,7 @@ class JobStore:
             if record is None or record.status in TERMINAL_STATUSES:
                 return False
 
-            clamped = min(1.0, max(0.0, float(progress)))
-            next_progress = max(record.progress, clamped)
+            next_progress = self._monotonic_progress(record.progress, progress)
             next_stage = self._monotonic_stage(record.stage, stage)
             next_message = stage_message if stage_message is not None else record.stage_message
             now = utc_now_iso()
@@ -433,13 +444,24 @@ class JobStore:
         return removed
 
     @staticmethod
+    def _monotonic_progress(current: float, candidate: Any) -> float:
+        base = current if math.isfinite(current) and 0.0 <= current <= 1.0 else 0.0
+        if (
+            isinstance(candidate, bool)
+            or not isinstance(candidate, (int, float))
+            or not math.isfinite(candidate)
+        ):
+            return base
+        return max(base, min(1.0, max(0.0, float(candidate))))
+
+    @staticmethod
     def _monotonic_stage(
         current: StageName | None,
         candidate: StageName | None,
     ) -> StageName | None:
-        if candidate is None:
+        if candidate is None or candidate not in STAGE_ORDER:
             return current
-        if current is None:
+        if current is None or current not in STAGE_ORDER:
             return candidate
         if STAGE_ORDER[candidate] >= STAGE_ORDER[current]:
             return candidate

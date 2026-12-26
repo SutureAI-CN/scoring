@@ -66,9 +66,21 @@ class ExtractedFrame:
     timestamp_sec: float
 
 
+def sanitize_filename(filename: str | None) -> str:
+    """Return a clean basename stripped of POSIX/Windows path prefixes and control chars."""
+    if not filename:
+        return ""
+    cleaned = filename.replace("\\", "/").rstrip("/")
+    basename = cleaned.rsplit("/", 1)[-1]
+    basename = "".join(ch for ch in basename if ord(ch) >= 32 and ord(ch) != 127).strip()
+    if basename in {".", ".."}:
+        return ""
+    return basename
+
+
 def validate_video_extension(filename: str | None) -> str:
     """Validate and return the normalized file extension without trusting client paths."""
-    safe_name = Path(filename or "").name
+    safe_name = sanitize_filename(filename)
     ext = Path(safe_name).suffix.lower()
     if ext not in ALLOWED_VIDEO_EXTENSIONS:
         allowed = ", ".join(sorted(ALLOWED_VIDEO_EXTENSIONS))
@@ -89,6 +101,8 @@ def save_uploaded_stream(
     expected_sha256: str | None = None,
 ) -> SavedVideo:
     """Save an uploaded video stream using a safe UUID filename and enforce size/hash limits."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError(f"max_bytes must be a positive integer, got {max_bytes!r}")
     ext = validate_video_extension(original_filename)
     uploads_dir.mkdir(parents=True, exist_ok=True)
     target = uploads_dir / f"{uuid.uuid4().hex}{ext}"
@@ -202,8 +216,20 @@ def probe_video(video_path: Path, ffprobe_path: str | None) -> VideoMetadata:
             retryable=False,
         ) from exc
 
-    streams = payload.get("streams") or []
-    video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if not isinstance(payload, dict):
+        raise MediaProcessingError(
+            code="unsupported_format",
+            message=f"ffprobe returned non-object JSON payload: {type(payload).__name__}",
+            user_message="We could not read metadata from this video file. Please re-export as MP4 and retry.",
+            retryable=False,
+        )
+
+    raw_streams = payload.get("streams")
+    streams = raw_streams if isinstance(raw_streams, list) else []
+    video_stream = next(
+        (s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"),
+        None,
+    )
     if streams and video_stream is None:
         raise MediaProcessingError(
             code="unsupported_format",
@@ -212,7 +238,8 @@ def probe_video(video_path: Path, ffprobe_path: str | None) -> VideoMetadata:
             retryable=False,
         )
 
-    raw_duration = (payload.get("format") or {}).get("duration")
+    fmt = payload.get("format")
+    raw_duration = fmt.get("duration") if isinstance(fmt, dict) else None
     try:
         duration = float(raw_duration)
     except (TypeError, ValueError) as exc:
@@ -231,8 +258,17 @@ def probe_video(video_path: Path, ffprobe_path: str | None) -> VideoMetadata:
             retryable=False,
         )
 
-    width = int(video_stream["width"]) if video_stream and video_stream.get("width") else None
-    height = int(video_stream["height"]) if video_stream and video_stream.get("height") else None
+    def _parse_dim(val: object) -> int | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            parsed = int(val)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None
+        return parsed if parsed > 0 else None
+
+    width = _parse_dim(video_stream.get("width")) if video_stream else None
+    height = _parse_dim(video_stream.get("height")) if video_stream else None
     return VideoMetadata(duration_seconds=round(duration, 3), width=width, height=height)
 
 
@@ -253,8 +289,15 @@ def extract_frames(
             user_message="Scoring service frame extractor is unavailable. Please contact an administrator.",
             retryable=False,
         )
-    if fps <= 0:
-        raise ValueError(f"fps must be positive, got {fps}")
+    if (
+        isinstance(fps, bool)
+        or not isinstance(fps, (int, float))
+        or not math.isfinite(fps)
+        or fps <= 0
+    ):
+        raise ValueError(f"fps must be a finite positive number, got {fps!r}")
+    if isinstance(scale_width, bool) or not isinstance(scale_width, int) or scale_width <= 0:
+        raise ValueError(f"scale_width must be a positive integer, got {scale_width!r}")
 
     frames_dir.mkdir(parents=True, exist_ok=True)
     pattern = frames_dir / "frame_%06d.jpg"
@@ -311,11 +354,22 @@ def extract_frames(
             retryable=False,
         )
 
+    valid_duration = (
+        float(duration_seconds)
+        if (
+            duration_seconds is not None
+            and not isinstance(duration_seconds, bool)
+            and isinstance(duration_seconds, (int, float))
+            and math.isfinite(duration_seconds)
+            and duration_seconds >= 0.0
+        )
+        else None
+    )
     extracted: list[ExtractedFrame] = []
     for index, path in enumerate(frame_paths):
         ts = index / fps
-        if duration_seconds is not None:
-            ts = min(ts, duration_seconds)
+        if valid_duration is not None:
+            ts = min(ts, valid_duration)
         extracted.append(ExtractedFrame(path=path, timestamp_sec=round(ts, 3)))
     return extracted
 
